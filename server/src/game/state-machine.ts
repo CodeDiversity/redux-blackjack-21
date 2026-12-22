@@ -16,7 +16,10 @@ export type Action =
   | { type: 'round:ready'; seatId: string }
   | { type: 'round:betDeadline'; seatId: string }
   | { type: 'round:advance'; seatId: string }
-  | { type: 'round:dealingComplete'; seatId: string };
+  | { type: 'round:dealingComplete'; seatId: string }
+  // Server-internal: the seat has left mid-round. Stands all its unfinished
+  // hands and, if it held the turn, passes the turn on.
+  | { type: 'seat:forfeit'; seatId: string };
 
 export class GameError extends Error {
   constructor(public code: string) { super(code); }
@@ -34,7 +37,10 @@ export type GameEvent =
   | { type: 'round:dealerPlay'; dealerFinalHand: CardSlot[] }
   | { type: 'round:betDeadline'; seatId: string; dealtCards: { playerIndex: number; cards: [Card, Card] }[]; dealerUpcard: Card | null }
   | { type: 'round:advance'; seatId: string }
-  | { type: 'round:dealingComplete'; seatId: string };
+  | { type: 'round:dealingComplete'; seatId: string }
+  // Server-internal: the seat has left mid-round. Stands all its unfinished
+  // hands and, if it held the turn, passes the turn on.
+  | { type: 'seat:forfeit'; seatId: string };
 
 // --- XState context ---------------------------------------------------------
 
@@ -161,9 +167,7 @@ export const guards: GuardDef[] = [
       p.status !== 'empty' && p.status !== 'sitting_out' && p.hands[0]?.bet > 0) },
   { name: 'allHandsActed', errorCode: 'INVALID_PHASE',
     predicate: (s) => {
-      const acting = s.players.filter((p) => p.status === 'acting');
-      if (acting.length === 0) return false;
-      return acting.every((p) => p.hands.every((h) => h.stood || h.busted || h.doubled || h.cards.length === 0));
+      return allDealtHandsComplete(s.players);
     }},
 ];
 
@@ -201,6 +205,9 @@ function advanceToNextActingSeat(players: PlayerSeat[], from: number): { seat: n
   for (let i = 1; i <= n; i++) {
     const idx = (from + i) % n;
     const s = players[idx];
+    // Never hand the turn to a seat that has left or is sitting out — doing so
+    // would revive it as 'acting' with nobody there to act.
+    if (s.status === 'empty' || s.status === 'sitting_out') continue;
     const firstIncomplete = s.hands.findIndex(
       (h) => !h.stood && !h.busted && !h.doubled && h.cards.length > 0,
     );
@@ -212,6 +219,18 @@ function advanceToNextActingSeat(players: PlayerSeat[], from: number): { seat: n
     }
   }
   return { seat: null, players };
+}
+
+// True when the round has dealt cards to someone and no 'acting' seat has an
+// unfinished hand. Seats that left mid-round (status 'empty' but still holding
+// cards) count as "in the round", so the dealer still plays and the table
+// settles even if every remaining player has gone.
+function allDealtHandsComplete(players: PlayerSeat[]): boolean {
+  const dealt = players.some((p) => p.status !== 'sitting_out' && p.hands.some((h) => h.cards.length > 0));
+  if (!dealt) return false;
+  return players
+    .filter((p) => p.status === 'acting')
+    .every((p) => p.hands.every((h) => h.stood || h.busted || h.doubled || h.cards.length === 0));
 }
 
 function makeGuardFn(g: GuardDef) {
@@ -272,9 +291,7 @@ export const machine = setup({
       // as a guard against future code that might pre-mark the new hand as
       // "complete" in assignSplit.
       if (event.type === 'hand:split') return false;
-      const acting = context.players.filter((p) => p.status === 'acting');
-      if (acting.length === 0) return false;
-      return acting.every((p) => p.hands.every((h) => h.stood || h.busted || h.doubled || h.cards.length === 0));
+      return allDealtHandsComplete(context.players);
     },
   },
   actions: {
@@ -290,6 +307,7 @@ export const machine = setup({
         return {
           ...p,
           hands: [{ ...p.hands[0], cards: [...deal.cards] }],
+          activeHandIndex: 0,
           status: 'acting' as const,
         };
       });
@@ -318,7 +336,9 @@ export const machine = setup({
         !newHands[nextHandIndex].stood && !newHands[nextHandIndex].busted && !newHands[nextHandIndex].doubled;
       const midPlayers = context.players.map((p, i) =>
         i === context.activeSeat
-          ? { ...p, hands: newHands, activeHandIndex: handComplete ? nextHandIndex : player.activeHandIndex }
+          // Only move to the next hand if one exists — otherwise the index would
+          // point past the end and lock this seat out of the next round.
+          ? { ...p, hands: newHands, activeHandIndex: stillHasHand ? nextHandIndex : player.activeHandIndex }
           : p,
       );
       const { seat: activeSeat, players: newPlayers } = handComplete
@@ -397,6 +417,20 @@ export const machine = setup({
         ),
       };
     }),
+    assignForfeit: assign(({ context, event }) => {
+      if (event.type !== 'seat:forfeit') return {};
+      const idx = context.players.findIndex((p) => p.id === event.seatId);
+      if (idx === -1) return {};
+      const players = context.players.map((p, i) =>
+        i === idx
+          ? { ...p, hands: p.hands.map((h) => (h.busted || h.doubled || h.cards.length === 0 ? h : { ...h, stood: true })) }
+          : p,
+      );
+      const { seat: activeSeat, players: newPlayers } = context.activeSeat === idx
+        ? advanceToNextActingSeat(players, idx)
+        : { seat: context.activeSeat, players };
+      return { __actionCount: context.__actionCount + 1, players: newPlayers, activeSeat };
+    }),
     assignDealerHand: assign(({ context, event }) => {
       if (event.type !== 'round:dealerPlay') return {};
       const hiddenCount = context.dealer.cards.filter((c) => 'hidden' in c).length;
@@ -445,8 +479,8 @@ export const machine = setup({
         dealer: { ...emptyHand },
         players: context.players.map((p) => {
           if (p.status === 'empty' || p.status === 'sitting_out') return p;
-          if (p.bankroll === 0) return { ...p, hands: [emptyHand], status: 'sitting_out' as const };
-          return { ...p, hands: [emptyHand], status: 'betting' as const };
+          if (p.bankroll === 0) return { ...p, hands: [emptyHand], activeHandIndex: 0, status: 'sitting_out' as const };
+          return { ...p, hands: [emptyHand], activeHandIndex: 0, status: 'betting' as const };
         }),
         activeSeat: null,
         lastResult: null,
@@ -480,6 +514,7 @@ export const machine = setup({
     dealing: {
       on: {
         'round:dealingComplete': { target: 'player_turn', guard: 'isDealingPhase' },
+        'seat:forfeit': { actions: 'assignForfeit' },
       },
     },
     player_turn: {
@@ -488,6 +523,7 @@ export const machine = setup({
         'hand:stand': { actions: 'assignStand', guard: and(['isActiveSeat', 'isHandActive', 'isHandActionable']) },
         'hand:double': { actions: 'assignDouble', guard: and(['isActiveSeat', 'isHandActive', 'isDoubleableHand', 'hasSufficientFundsForDouble']) },
         'hand:split': { actions: 'assignSplit', guard: and(['isActiveSeat', 'isHandActive', 'canSplitHand', 'hasSufficientFundsForSplit', 'noAcesRuleForSplit']) },
+        'seat:forfeit': { actions: 'assignForfeit' },
       },
       always: [{ guard: 'allHandsActed', target: 'dealer_turn' }],
     },

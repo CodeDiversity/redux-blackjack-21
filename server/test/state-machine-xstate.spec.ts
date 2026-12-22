@@ -357,7 +357,9 @@ describe('activeHandIndex walks all hands in order', () => {
     };
     const next = applyAction(state, { type: 'hand:hit', seatId: 's0', handIndex: 1 }, () => ({ suit: '♠', rank: 'K' }));
     expect(next.players[0].hands[1].busted).toBe(true);
-    expect(next.players[0].activeHandIndex).toBe(2);
+    // Stays on the last hand rather than pointing past the end (an out-of-range
+    // index locked the seat out of the following round).
+    expect(next.players[0].activeHandIndex).toBe(1);
   });
 
   it('hand:hit to a non-completing total does not bump activeHandIndex', () => {

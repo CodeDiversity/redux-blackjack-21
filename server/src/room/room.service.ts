@@ -60,11 +60,27 @@ export class RoomService {
     return { seatId: entry.seatId };
   }
 
-  leaveRoom(roomId: string, socketId: string): { state: GameState; destroyed: boolean; hostId?: string } {
+  /**
+   * `draw` is needed when the leaver is mid-round: their unfinished hands are
+   * forfeited (stood), which may complete the round and trigger dealer play.
+   */
+  leaveRoom(roomId: string, socketId: string, draw?: () => Card): { state: GameState; destroyed: boolean; hostId?: string } {
     const room = this.rooms.get(roomId);
     if (!room) return { state: createInitialState(roomId, Config.SEAT_COUNT), destroyed: true };
     const seatEntry = [...room.seats.values()].find((e) => e.socketId === socketId);
     if (!seatEntry) return { state: room.state, destroyed: false };
+    const leaver = room.state.players.find((p) => p.id === seatEntry.seatId);
+    const midRound = room.state.phase === 'dealing' || room.state.phase === 'player_turn';
+    if (draw && midRound && leaver?.status === 'acting') {
+      // Forfeit while the seat is still 'acting' so the turn passes on and,
+      // if this was the last unfinished seat, the dealer plays out the round.
+      try {
+        this.apply(roomId, { type: 'seat:forfeit', seatId: seatEntry.seatId }, draw);
+      } catch (e) {
+        if (!(e instanceof GameError)) throw e;
+        // Rejected forfeit: fall through and just vacate the seat.
+      }
+    }
     room.seats.delete(seatEntry.seatId);
     room.state = {
       ...room.state,

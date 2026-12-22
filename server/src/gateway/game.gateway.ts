@@ -19,6 +19,8 @@ import { recordHand, type Outcome } from '../storage/hands.repository';
 import { handTotal } from '../game/hand';
 import type { Card, GameState, LobbyState, ServerEvent } from '../shared/types';
 
+type AutoPhase = 'settled' | 'betting' | 'dealing' | 'player_turn';
+
 @WebSocketGateway({ cors: { origin: 'http://localhost:5173', credentials: true } })
 export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy {
   @WebSocketServer() server!: Server;
@@ -40,7 +42,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
    * we attach to the `game:state` payload as `phaseEndsAt` so clients can
    * render countdowns without an extra wire event.
    */
-  private pendingTimers = new Map<string, { timer: NodeJS.Timeout; fireAt: number }>();
+  private pendingTimers = new Map<string, { timer: NodeJS.Timeout; fireAt: number; turnKey?: string }>();
 
   /**
    * Clear all pending leave timers on module destroy so the Node event loop
@@ -97,7 +99,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       this.pendingLeaves.delete(leaveKey);
       // The seat may already be gone (e.g. a later explicit leave or a
       // game-state eviction). leaveRoom is safe to call either way.
-      const { state, destroyed } = this.rooms.leaveRoom(roomId, oldSocketId);
+      const { state, destroyed } = this.rooms.leaveRoom(roomId, oldSocketId, this.drawFor(roomId));
       if (destroyed) {
         this.cancelAutoAdvance(roomId);  // clear any pending settle/bet timer before teardown
         this.games.discardRoom(roomId);
@@ -117,15 +119,34 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     return true;
   }
 
-  private scheduleAutoAdvance(roomId: string, phase: 'settled' | 'betting' | 'dealing') {
+  private scheduleAutoAdvance(roomId: string, phase: AutoPhase, turnKey?: string) {
+    // A player_turn timer only restarts when the turn actually moves (new seat,
+    // new hand, or a card drawn) — not on unrelated broadcasts like a
+    // reconnect, which would otherwise let anyone extend an idle player's turn.
+    if (turnKey !== undefined && this.pendingTimers.get(roomId)?.turnKey === turnKey) return;
     this.cancelAutoAdvance(roomId);
     const ms =
-      phase === 'settled'  ? Config.SETTLE_PAUSE_MS :
-      phase === 'betting'  ? Config.BET_DEADLINE_MS :
-                             Config.DEALING_DURATION_MS;
+      phase === 'settled'     ? Config.SETTLE_PAUSE_MS :
+      phase === 'betting'     ? Config.BET_DEADLINE_MS :
+      phase === 'player_turn' ? Config.TURN_TIMEOUT_MS :
+                                Config.DEALING_DURATION_MS;
     const fireAt = Date.now() + ms;
     const timer = setTimeout(() => this.fireAutoAdvance(roomId, phase), ms);
-    this.pendingTimers.set(roomId, { timer, fireAt });
+    this.pendingTimers.set(roomId, { timer, fireAt, turnKey });
+  }
+
+  private turnKey(state: GameState): string {
+    const seat = state.activeSeat === null ? undefined : state.players[state.activeSeat];
+    const hand = seat?.hands[seat.activeHandIndex];
+    return `${state.roundNumber}:${state.activeSeat}:${seat?.activeHandIndex}:${hand?.cards.length}`;
+  }
+
+  /** Draw function for a room, making sure the shoe exists first. */
+  private drawFor(roomId: string): (() => Card) | undefined {
+    const state = this.rooms.getState(roomId);
+    if (!state) return undefined;
+    this.games.ensureShoe(roomId, state);
+    return () => this.games.draw(roomId).card;
   }
 
   private cancelAutoAdvance(roomId: string) {
@@ -151,7 +172,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       p.status === 'empty' || p.status === 'sitting_out' || (p.hands[0]?.bet ?? 0) > 0);
   }
 
-  private fireAutoAdvance(roomId: string, phase: 'settled' | 'betting' | 'dealing') {
+  private fireAutoAdvance(roomId: string, phase: AutoPhase) {
     this.pendingTimers.delete(roomId);
     const room = this.rooms.getState(roomId);
     if (!room) return;
@@ -162,7 +183,19 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         this.rooms.apply(roomId, { type: 'round:advance', seatId: '__server__' });
         this.broadcastAll(roomId, this.rooms.getState(roomId)!);
       } else if (phase === 'dealing') {
-        this.rooms.apply(roomId, { type: 'round:dealingComplete', seatId: '__server__' });
+        // Pass a draw: if every dealt seat has already finished (e.g. forfeited
+        // during dealing), entering player_turn goes straight to dealer play.
+        this.rooms.apply(roomId, { type: 'round:dealingComplete', seatId: '__server__' }, this.drawFor(roomId));
+        this.broadcastAll(roomId, this.rooms.getState(roomId)!);
+      } else if (phase === 'player_turn') {
+        // Idle player: stand their active hand so the table keeps moving.
+        const seat = room.activeSeat === null ? undefined : room.players[room.activeSeat];
+        if (!seat) return;
+        this.rooms.apply(
+          roomId,
+          { type: 'hand:stand', seatId: seat.id, handIndex: seat.activeHandIndex },
+          this.drawFor(roomId),
+        );
         this.broadcastAll(roomId, this.rooms.getState(roomId)!);
       } else {
         this.fireBetDeadlineNow(roomId);
@@ -305,6 +338,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (state.phase === 'settled') this.scheduleAutoAdvance(roomId, 'settled');
     else if (state.phase === 'betting') this.scheduleAutoAdvance(roomId, 'betting');
     else if (state.phase === 'dealing') this.scheduleAutoAdvance(roomId, 'dealing');
+    else if (state.phase === 'player_turn') this.scheduleAutoAdvance(roomId, 'player_turn', this.turnKey(state));
     else this.cancelAutoAdvance(roomId);
 
     const lobby = this.rooms.getLobbyState(roomId);
@@ -370,7 +404,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   }
 
   private attachPhaseEndsAt(roomId: string, state: GameState): GameState {
-    if (state.phase !== 'settled' && state.phase !== 'betting' && state.phase !== 'dealing') {
+    if (state.phase !== 'settled' && state.phase !== 'betting' && state.phase !== 'dealing' && state.phase !== 'player_turn') {
       return { ...state, phaseEndsAt: null };
     }
     const entry = this.pendingTimers.get(roomId);

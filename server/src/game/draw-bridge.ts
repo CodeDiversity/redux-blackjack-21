@@ -14,6 +14,7 @@ export function prepareEvent(state: GameState, action: Action, draw?: () => Card
     case 'round:ready':
     case 'round:advance':
     case 'round:dealingComplete':
+    case 'seat:forfeit':
       return { ...action };
 
     case 'hand:hit':
